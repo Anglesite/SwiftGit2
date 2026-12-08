@@ -23,6 +23,13 @@ let package = Package(
     targets: [
         .target(
             name: "SwiftGit2",
+            dependencies: ["Clibgit2", "CSwiftGit2Options"]
+        ),
+        // Non-variadic wrappers for `git_libgit2_opts`, which Swift can't call. A separate
+        // target because `Clibgit2` builds the libgit2 submodule in place. Added for
+        // anglesite/SwiftGit2 (Anglesite-app#2406).
+        .target(
+            name: "CSwiftGit2Options",
             dependencies: ["Clibgit2"]
         ),
         .testTarget(

@@ -65,4 +65,10 @@ public extension NSError {
 	var isLibGit2AuthenticationFailure: Bool {
 		return libGit2ErrorCode == GIT_EAUTH.rawValue
 	}
+
+	/// True when a remote operation ran past a limit set with `SwiftGit2SetServerTimeouts`
+	/// (`GIT_TIMEOUT`). Added for anglesite/SwiftGit2 (Anglesite-app#2406).
+	var isLibGit2Timeout: Bool {
+		return libGit2ErrorCode == GIT_TIMEOUT.rawValue
+	}
 }
