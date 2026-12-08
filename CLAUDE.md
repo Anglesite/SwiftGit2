@@ -74,6 +74,9 @@ From `Sources/AnglesiteCore` in Anglesite-app (`SwiftGit2Bootstrap`, `InProcessG
   itself and hands the pack to `git_odb_write_pack`. Read side only; bundle *creation* does not
   exist here yet (Anglesite-app#655 will need it).
 - `Credentials.plaintext` (HTTPS token auth) and `.default`
+- `SwiftGit2SetServerTimeouts(_:)` / `ServerTimeouts` (`ServerTimeouts.swift`, backed by the
+  `CSwiftGit2Options` C target: `git_libgit2_opts` is variadic, so Swift can't call it) and
+  `NSError.isLibGit2Timeout` — the app's limit on stalled remote calls (Anglesite-app#2406)
 - `Diff.Status`, `StatusEntry`, `Branch`, `Signature`, `OID`
 
 Auth in the app is HTTPS-only (`x-access-token` + GitHub PAT). SSH is effectively unavailable
