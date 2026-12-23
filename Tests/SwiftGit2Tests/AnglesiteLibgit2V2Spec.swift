@@ -3,7 +3,8 @@
 //  SwiftGit2Tests
 //
 //  Coverage for the move to libgit2 2.0 (Anglesite-app#2624): the build settings it renamed,
-//  and the checkout progress callback, which now returns a value and also runs during planning.
+//  the checkout progress callback, which now returns a value and also runs during planning, and
+//  two new defaults this package turns back: SHA-256 repositories open, and status writes the index.
 
 import Foundation
 import Testing
@@ -34,11 +35,61 @@ import SwiftGit2
 		#expect(!message.contains("no TLS stream"), "GIT_HTTPS_SECURETRANSPORT is not defined")
 	}
 
+	private func makeTempDir(_ label: String) throws -> URL {
+		let directory = FileManager.default.temporaryDirectory
+			.appendingPathComponent("swiftgit2-\(label)-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		return directory
+	}
+
+	@Test("a SHA-256 repository is refused, and its IDs print in full")
+	func sha256() throws {
+		_ = SwiftGit2Init()
+		defer { _ = SwiftGit2Shutdown() }
+		let directory = try makeTempDir("sha256")
+		defer { try? FileManager.default.removeItem(at: directory) }
+
+		var options = git_repository_init_options()
+		#expect(git_repository_init_options_init(
+			&options, UInt32(GIT_REPOSITORY_INIT_OPTIONS_VERSION)) == GIT_OK.rawValue)
+		options.oid_type = GIT_OID_SHA256
+		var pointer: OpaquePointer?
+		#expect(git_repository_init_ext(&pointer, directory.path, &options) == GIT_OK.rawValue)
+		git_repository_free(pointer)
+
+		guard case .failure = Repository.at(directory) else { Issue.record("at(_:) opened it"); return }
+		guard case .failure = Repository.isValid(url: directory) else { Issue.record("isValid accepted it"); return }
+
+		let digits = String(repeating: "0123456789abcdef", count: 4)
+		var oid = git_oid()
+		#expect(git_oid_from_string(&oid, digits, GIT_OID_SHA256) == GIT_OK.rawValue)
+		#expect(OID(oid).description == digits)
+	}
+
+	@Test("status leaves the index file alone unless asked to update it")
+	func statusIsReadOnly() throws {
+		let directory = try makeTempDir("status")
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let repository = try Repository.create(at: directory).get()
+		let file = directory.appendingPathComponent("one.txt")
+		try "one".write(to: file, atomically: true, encoding: .utf8)
+		try repository.addAll().get()
+
+		// Same content, new time stamp: the index entry is stale, which is what 2.0 would refresh.
+		try FileManager.default.setAttributes(
+			[.modificationDate: Date(timeIntervalSinceNow: -3_600)], ofItemAtPath: file.path)
+		let index = directory.appendingPathComponent(".git/index")
+		let before = try Data(contentsOf: index)
+		_ = try repository.status().get()
+		#expect(try Data(contentsOf: index) == before)
+
+		_ = try repository.status(options: [.includeUntracked, .updateIndex]).get()
+		#expect(try Data(contentsOf: index) != before)
+	}
+
 	@Test("checkout progress counts up to the total, and the block outlives the planning calls")
 	func checkoutProgress() throws {
-		let directory = FileManager.default.temporaryDirectory
-			.appendingPathComponent("swiftgit2-progress-\(UUID().uuidString)", isDirectory: true)
-		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		let directory = try makeTempDir("progress")
 		defer { try? FileManager.default.removeItem(at: directory) }
 
 		let repository = try Repository.create(at: directory).get()

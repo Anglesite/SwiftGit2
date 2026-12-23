@@ -46,12 +46,12 @@ public struct OID {
 
 extension OID: CustomStringConvertible {
 	public var description: String {
-		let length = Int(GIT_OID_RAWSZ) * 2
-		let string = UnsafeMutablePointer<Int8>.allocate(capacity: length)
+		// Sized for SHA-256 too: a remote can list such IDs, and libgit2 writes as many digits as
+		// the ID's own type has.
+		var buffer = [CChar](repeating: 0, count: Int(GIT_OID_SHA256_SIZE) * 2 + 1)
 		var oid = self.oid
-		git_oid_fmt(string, &oid)
-
-		return String(bytesNoCopy: string, length: length, encoding: .ascii, freeWhenDone: true)!
+		git_oid_tostr(&buffer, buffer.count, &oid)
+		return String(cString: buffer)
 	}
 }
 

@@ -181,8 +181,26 @@ public final class Repository {
 			return Result.failure(NSError(gitError: result, pointOfFailure: "git_repository_open"))
 		}
 
-		let repository = Repository(pointer!)
-		return Result.success(repository)
+		return wrapSHA1(pointer!, pointOfFailure: "git_repository_open")
+	}
+
+	/// Takes ownership of a repository that libgit2 opened, or frees it and fails if its object
+	/// IDs are not SHA-1. libgit2 2.0 opens SHA-256 repositories, which 1.9 refused; `OID` and
+	/// the bundle reader here, and Anglesite-app's own code, know only 40-digit IDs. Added for
+	/// anglesite/SwiftGit2 (Anglesite-app#2624).
+	private class func wrapSHA1(_ pointer: OpaquePointer, pointOfFailure: String) -> Result<Repository, NSError> {
+		guard git_repository_oid_type(pointer) == GIT_OID_SHA1 else {
+			git_repository_free(pointer)
+			return .failure(NSError(
+				domain: libGit2ErrorDomain,
+				code: Int(GIT_ERROR.rawValue),
+				userInfo: [
+					NSLocalizedDescriptionKey: "unsupported object format: only SHA-1 repositories are supported",
+					NSLocalizedFailureReasonErrorKey: "\(pointOfFailure) failed.",
+				]
+			))
+		}
+		return .success(Repository(pointer))
 	}
 
 	/// Clone the repository from a given URL.
@@ -222,8 +240,7 @@ public final class Repository {
 				return Result.failure(NSError(gitError: result, pointOfFailure: "git_clone"))
 			}
 
-			let repository = Repository(pointer!)
-			return Result.success(repository)
+			return Repository.wrapSHA1(pointer!, pointOfFailure: "git_clone")
 		}
 	}
 
@@ -1192,6 +1209,12 @@ public final class Repository {
 		}
 		var listOptions = pointer.move()
 		listOptions.flags = options.rawValue
+		// libgit2 2.0 refreshes the index by default, which takes `index.lock`: a commit or an add
+		// on another `Repository` at that moment then fails with GIT_ELOCKED. Keep status read-only
+		// unless the caller asks. libgit2 refuses the `updateIndex` flag together with this field.
+		if !options.contains(.updateIndex) {
+			listOptions.update_index = GIT_INDEX_UPDATE_NONE
+		}
 		pointer.deallocate()
 
 		var unsafeStatus: OpaquePointer? = nil
@@ -1220,7 +1243,8 @@ public final class Repository {
 
 	/// - returns: `.success(true)` iff there is a git repository at `url`,
 	///   `.success(false)` if there isn't,
-	///   and a `.failure` if there's been an error.
+	///   and a `.failure` if there's been an error, or if `at(_:)` can't use the repository
+	///   because it is not SHA-1.
 	public static func isValid(url: URL) -> Result<Bool, NSError> {
 		LibGit2Bootstrap.ensureInitialized
 		var pointer: OpaquePointer?
@@ -1233,7 +1257,7 @@ public final class Repository {
 		case GIT_ENOTFOUND.rawValue:
 			return .success(false)
 		case GIT_OK.rawValue:
-			return .success(true)
+			return wrapSHA1(pointer!, pointOfFailure: "git_repository_open_ext").map { _ in true }
 		default:
 			return .failure(NSError(gitError: result, pointOfFailure: "git_repository_open_ext"))
 		}

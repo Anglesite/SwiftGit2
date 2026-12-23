@@ -4,9 +4,10 @@
 //
 //  Reading git bundles. Added for anglesite/SwiftGit2 (Anglesite-app#988).
 //
-//  libgit2 has no bundle support of any kind — there is no `git_bundle_*` API, and
-//  `git_clone` does not recognise a bundle file as a remote (it reports "could not find
-//  repository at …/x.bundle" for thin and complete bundles alike). Anglesite-app's container
+//  Before 2.0, libgit2 had no bundle support of any kind: `git_clone` did not recognise a bundle
+//  file as a remote (it reported "could not find repository at …/x.bundle" for thin and complete
+//  bundles alike). libgit2 2.0 can clone and fetch from a local bundle file, but still has no
+//  `git_bundle_*` API to read a header or unpack without a remote. Anglesite-app's container
 //  edit-sync hands a bundle back from the guest over stdout and had no way to read it, so the
 //  whole path was dead (Anglesite-app#988); Anglesite-app#655 is the same gap in its iCloud
 //  sync transport.
