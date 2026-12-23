@@ -11,30 +11,39 @@ import Clibgit2
 
 public typealias CheckoutProgressBlock = (String?, Int, Int) -> Void
 
-/// Helper function used as the libgit2 progress callback in git_checkout_options.
-/// This is a function with a type signature of git_checkout_progress_cb.
-private func checkoutProgressCallback(path: UnsafePointer<Int8>?, completedSteps: Int, totalSteps: Int,
-                                      payload: UnsafeMutableRawPointer?) {
-	if let payload = payload {
-		let buffer = payload.assumingMemoryBound(to: CheckoutProgressBlock.self)
-		let block: CheckoutProgressBlock
-		if completedSteps < totalSteps {
-			block = buffer.pointee
-		} else {
-			block = buffer.move()
-			buffer.deallocate()
-		}
-		block(path.flatMap(String.init(validatingUTF8:)), completedSteps, totalSteps)
+/// Carries a checkout's progress block through libgit2 as an *unretained* pointer. The caller
+/// keeps it alive (`withExtendedLifetime`) across the libgit2 call, as with
+/// `RemoteCallbackPayload`. The callback must not free it: since libgit2 2.0 the callback also
+/// runs while the checkout is planned, with 0 of 0 steps, so "completed == total" no longer means
+/// the last call. Added for anglesite/SwiftGit2 (Anglesite-app#2624).
+private final class CheckoutProgressPayload {
+	let block: CheckoutProgressBlock
+
+	init(_ block: @escaping CheckoutProgressBlock) {
+		self.block = block
 	}
+}
+
+/// Helper function used as the libgit2 progress callback in git_checkout_options.
+/// This is a function with a type signature of git_checkout_progress_cb. Returns 0 to continue;
+/// libgit2 cancels the checkout on any other value.
+private func checkoutProgressCallback(path: UnsafePointer<Int8>?, completedSteps: Int, totalSteps: Int,
+                                      payload: UnsafeMutableRawPointer?) -> Int32 {
+	// Planning calls: the number of steps isn't known yet, so there is no progress to report.
+	guard totalSteps > 0, let payload = payload else { return 0 }
+	let holder = Unmanaged<CheckoutProgressPayload>.fromOpaque(payload).takeUnretainedValue()
+	holder.block(path.flatMap(String.init(validatingUTF8:)), completedSteps, totalSteps)
+	return 0
 }
 
 /// Helper function for initializing libgit2 git_checkout_options.
 ///
 /// :param: strategy The strategy to be used when checking out the repo, see CheckoutStrategy
-/// :param: progress A block that's called with the progress of the checkout.
+/// :param: progress The payload whose block is called with the progress of the checkout. The
+///         options hold an unretained pointer to it, so keep it alive across the libgit2 call.
 /// :returns: Returns a git_checkout_options struct with the progress members set.
 private func checkoutOptions(strategy: CheckoutStrategy,
-                             progress: CheckoutProgressBlock? = nil) -> git_checkout_options {
+                             progress: CheckoutProgressPayload? = nil) -> git_checkout_options {
 	// Do this because GIT_CHECKOUT_OPTIONS_INIT is unavailable in swift
 	let pointer = UnsafeMutablePointer<git_checkout_options>.allocate(capacity: 1)
 	git_checkout_init_options(pointer, UInt32(GIT_CHECKOUT_OPTIONS_VERSION))
@@ -43,11 +52,9 @@ private func checkoutOptions(strategy: CheckoutStrategy,
 
 	options.checkout_strategy = strategy.gitCheckoutStrategy.rawValue
 
-	if progress != nil {
+	if let progress = progress {
 		options.progress_cb = checkoutProgressCallback
-		let blockPointer = UnsafeMutablePointer<CheckoutProgressBlock>.allocate(capacity: 1)
-		blockPointer.initialize(to: progress!)
-		options.progress_payload = UnsafeMutableRawPointer(blockPointer)
+		options.payload = Unmanaged.passUnretained(progress).toOpaque()
 	}
 
 	return options
@@ -194,12 +201,13 @@ public final class Repository {
 	                        checkoutProgress: CheckoutProgressBlock? = nil) -> Result<Repository, NSError> {
 		LibGit2Bootstrap.ensureInitialized
 		let payload = RemoteCallbackPayload(credentials: credentials)
-		return withExtendedLifetime(payload) { () -> Result<Repository, NSError> in
+		let progress = checkoutProgress.map(CheckoutProgressPayload.init)
+		return withExtendedLifetime((payload, progress)) { () -> Result<Repository, NSError> in
 			var options = cloneOptions(
 				bare: bare,
 				localClone: localClone,
 				fetchOptions: fetchOptions(payload: Unmanaged.passUnretained(payload).toOpaque()),
-				checkoutOptions: checkoutOptions(strategy: checkoutStrategy, progress: checkoutProgress))
+				checkoutOptions: checkoutOptions(strategy: checkoutStrategy, progress: progress))
 
 			var pointer: OpaquePointer? = nil
 			let remoteURLString = (remoteURL as NSURL).isFileReferenceURL() ? remoteURL.path : remoteURL.absoluteString
@@ -686,14 +694,17 @@ public final class Repository {
 	/// :param: progress A block that's called with the progress of the checkout.
 	/// :returns: Returns a result with void or the error that occurred.
 	public func checkout(strategy: CheckoutStrategy, progress: CheckoutProgressBlock? = nil) -> Result<(), NSError> {
-		var options = checkoutOptions(strategy: strategy, progress: progress)
+		let payload = progress.map(CheckoutProgressPayload.init)
+		return withExtendedLifetime(payload) { () -> Result<(), NSError> in
+			var options = checkoutOptions(strategy: strategy, progress: payload)
 
-		let result = git_checkout_head(self.pointer, &options)
-		guard result == GIT_OK.rawValue else {
-			return Result.failure(NSError(gitError: result, pointOfFailure: "git_checkout_head"))
+			let result = git_checkout_head(self.pointer, &options)
+			guard result == GIT_OK.rawValue else {
+				return Result.failure(NSError(gitError: result, pointOfFailure: "git_checkout_head"))
+			}
+
+			return Result.success(())
 		}
-
-		return Result.success(())
 	}
 
 	/// Check out the given OID.

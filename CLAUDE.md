@@ -39,7 +39,7 @@ there. Two consequences:
 ## Building and testing
 
 ```sh
-git submodule update --init          # libgit2 sources (currently v1.9.x) — required
+git submodule update --init          # libgit2 sources (currently v2.0.x) — required
 swift build
 swift test                           # Swift Testing (@Suite/@Test), not XCTest/Quick
 ```
