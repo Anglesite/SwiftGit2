@@ -48,6 +48,8 @@ let package = Package(
                 "deps/pcre2/config.h.in",
                 // Fuzzing harness with its own entry point; libgit2's CMake doesn't build it either.
                 "deps/pcre2/pcre2_fuzzsupport.c",
+                "deps/reftable/CMakeLists.txt",
+                "deps/reftable/LICENSE",
                 "deps/xdiff/CMakeLists.txt",
                 "deps/zlib/CMakeLists.txt",
                 "deps/zlib/LICENSE",
@@ -70,6 +72,7 @@ let package = Package(
             sources: [
                 "deps/llhttp",
                 "deps/pcre2",
+                "deps/reftable",
                 "deps/xdiff",
                 "deps/zlib",
                 "src/libgit2",
@@ -92,6 +95,9 @@ let package = Package(
                 .headerSearchPath("deps/zlib"),
                 .headerSearchPath("src/libgit2"),
                 .headerSearchPath("src/util"),
+                // Last on purpose: reftable has its own tree.h, stack.h, error.h and so on, which
+                // must not win over the libgit2 headers of the same name.
+                .headerSearchPath("deps/reftable"),
 
                 .define("LIBGIT2_NO_FEATURES_H"),
                 .define("GIT_ARCH_64", to: "1"),
@@ -108,6 +114,7 @@ let package = Package(
                 // calls grow one shared git_str and abort the process in realloc
                 // (Anglesite-app#994).
                 .define("GIT_THREADS", to: "1"),
+                .define("GIT_THREADS_PTHREADS", to: "1"),
 
                 // Git regex configuration: the bundled PCRE2 (libgit2 1.9.5+ replaced PCRE with
                 // PCRE2). Mirrors libgit2's cmake/SelectRegex.cmake ("builtin") and
@@ -140,10 +147,13 @@ let package = Package(
                 .define("GIT_SSH", to: "1"),
                 .define("GIT_SSH_EXEC", to: "1"),
 
-                // Git HTTPS transport configuration
+                // Git HTTP(S) transport configuration. libgit2 2.0 renamed these (they were
+                // GIT_HTTPS + GIT_SECURE_TRANSPORT). A missing GIT_HTTP is not a build error:
+                // every http(s):// remote then fails with "unsupported URL protocol".
+                .define("GIT_HTTP", to: "1"),
                 .define("GIT_HTTPS", to: "1"),
                 .define("GIT_HTTPPARSER_BUILTIN", to: "1"),
-                .define("GIT_SECURE_TRANSPORT", to: "1"),
+                .define("GIT_HTTPS_SECURETRANSPORT", to: "1"),
 
                 // Git cryptography configuration
                 .define("GIT_SHA1_COMMON_CRYPTO", to: "1"),

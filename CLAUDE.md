@@ -39,7 +39,7 @@ there. Two consequences:
 ## Building and testing
 
 ```sh
-git submodule update --init          # libgit2 sources (currently v1.9.x) — required
+git submodule update --init          # libgit2 sources (currently v2.0.x) — required
 swift build
 swift test                           # Swift Testing (@Suite/@Test), not XCTest/Quick
 ```
@@ -70,7 +70,8 @@ From `Sources/AnglesiteCore` in Anglesite-app (`SwiftGit2Bootstrap`, `InProcessG
   unborn HEAD — that's the fork's founding patch, see below)
 - `Repository.push(remoteName:refspec:credentials:)`, `addRemote(named:url:)`
 - `Repository.unbundle(at:)` → `BundleHeader`, plus `swiftGit2BundleErrorDomain` / `BundleError`
-  (`Bundle.swift`) — libgit2 has no bundle API at all, so this parses the plain-text header
+  (`Bundle.swift`) — libgit2 has no public bundle API (2.0 can only clone and fetch from a local
+  bundle file), so this parses the plain-text header
   itself and hands the pack to `git_odb_write_pack`. Read side only; bundle *creation* does not
   exist here yet (Anglesite-app#655 will need it).
 - `Credentials.plaintext` (HTTPS token auth) and `.default`
@@ -100,6 +101,8 @@ Sandbox blocks that exec just like it blocks `git`.
 
 ## Sharp edges to keep in mind
 
+- SHA-1 repositories only. libgit2 2.0 also opens SHA-256 ones; `at`, `clone` and `isValid` refuse
+  them, because `OID(string:)`, `Bundle.swift` and the app know only 40-digit IDs.
 - Libgit2 initialization is automatic: every `Repository` entry point
   (`at`/`create`/`clone`/`isValid`) touches `LibGit2Bootstrap.ensureInitialized`. Explicit
   `SwiftGit2Init()` still works (libgit2 refcounts), but only call `SwiftGit2Shutdown()` to

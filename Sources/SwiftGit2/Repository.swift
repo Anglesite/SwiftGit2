@@ -11,30 +11,39 @@ import Clibgit2
 
 public typealias CheckoutProgressBlock = (String?, Int, Int) -> Void
 
-/// Helper function used as the libgit2 progress callback in git_checkout_options.
-/// This is a function with a type signature of git_checkout_progress_cb.
-private func checkoutProgressCallback(path: UnsafePointer<Int8>?, completedSteps: Int, totalSteps: Int,
-                                      payload: UnsafeMutableRawPointer?) {
-	if let payload = payload {
-		let buffer = payload.assumingMemoryBound(to: CheckoutProgressBlock.self)
-		let block: CheckoutProgressBlock
-		if completedSteps < totalSteps {
-			block = buffer.pointee
-		} else {
-			block = buffer.move()
-			buffer.deallocate()
-		}
-		block(path.flatMap(String.init(validatingUTF8:)), completedSteps, totalSteps)
+/// Carries a checkout's progress block through libgit2 as an *unretained* pointer. The caller
+/// keeps it alive (`withExtendedLifetime`) across the libgit2 call, as with
+/// `RemoteCallbackPayload`. The callback must not free it: since libgit2 2.0 the callback also
+/// runs while the checkout is planned, with 0 of 0 steps, so "completed == total" no longer means
+/// the last call. Added for anglesite/SwiftGit2 (Anglesite-app#2624).
+private final class CheckoutProgressPayload {
+	let block: CheckoutProgressBlock
+
+	init(_ block: @escaping CheckoutProgressBlock) {
+		self.block = block
 	}
+}
+
+/// Helper function used as the libgit2 progress callback in git_checkout_options.
+/// This is a function with a type signature of git_checkout_progress_cb. Returns 0 to continue;
+/// libgit2 cancels the checkout on any other value.
+private func checkoutProgressCallback(path: UnsafePointer<Int8>?, completedSteps: Int, totalSteps: Int,
+                                      payload: UnsafeMutableRawPointer?) -> Int32 {
+	// Planning calls: the number of steps isn't known yet, so there is no progress to report.
+	guard totalSteps > 0, let payload = payload else { return 0 }
+	let holder = Unmanaged<CheckoutProgressPayload>.fromOpaque(payload).takeUnretainedValue()
+	holder.block(path.flatMap(String.init(validatingUTF8:)), completedSteps, totalSteps)
+	return 0
 }
 
 /// Helper function for initializing libgit2 git_checkout_options.
 ///
 /// :param: strategy The strategy to be used when checking out the repo, see CheckoutStrategy
-/// :param: progress A block that's called with the progress of the checkout.
+/// :param: progress The payload whose block is called with the progress of the checkout. The
+///         options hold an unretained pointer to it, so keep it alive across the libgit2 call.
 /// :returns: Returns a git_checkout_options struct with the progress members set.
 private func checkoutOptions(strategy: CheckoutStrategy,
-                             progress: CheckoutProgressBlock? = nil) -> git_checkout_options {
+                             progress: CheckoutProgressPayload? = nil) -> git_checkout_options {
 	// Do this because GIT_CHECKOUT_OPTIONS_INIT is unavailable in swift
 	let pointer = UnsafeMutablePointer<git_checkout_options>.allocate(capacity: 1)
 	git_checkout_init_options(pointer, UInt32(GIT_CHECKOUT_OPTIONS_VERSION))
@@ -43,11 +52,9 @@ private func checkoutOptions(strategy: CheckoutStrategy,
 
 	options.checkout_strategy = strategy.gitCheckoutStrategy.rawValue
 
-	if progress != nil {
+	if let progress = progress {
 		options.progress_cb = checkoutProgressCallback
-		let blockPointer = UnsafeMutablePointer<CheckoutProgressBlock>.allocate(capacity: 1)
-		blockPointer.initialize(to: progress!)
-		options.progress_payload = UnsafeMutableRawPointer(blockPointer)
+		options.payload = Unmanaged.passUnretained(progress).toOpaque()
 	}
 
 	return options
@@ -174,8 +181,26 @@ public final class Repository {
 			return Result.failure(NSError(gitError: result, pointOfFailure: "git_repository_open"))
 		}
 
-		let repository = Repository(pointer!)
-		return Result.success(repository)
+		return wrapSHA1(pointer!, pointOfFailure: "git_repository_open")
+	}
+
+	/// Takes ownership of a repository that libgit2 opened, or frees it and fails if its object
+	/// IDs are not SHA-1. libgit2 2.0 opens SHA-256 repositories, which 1.9 refused; `OID` and
+	/// the bundle reader here, and Anglesite-app's own code, know only 40-digit IDs. Added for
+	/// anglesite/SwiftGit2 (Anglesite-app#2624).
+	private class func wrapSHA1(_ pointer: OpaquePointer, pointOfFailure: String) -> Result<Repository, NSError> {
+		guard git_repository_oid_type(pointer) == GIT_OID_SHA1 else {
+			git_repository_free(pointer)
+			return .failure(NSError(
+				domain: libGit2ErrorDomain,
+				code: Int(GIT_ERROR.rawValue),
+				userInfo: [
+					NSLocalizedDescriptionKey: "unsupported object format: only SHA-1 repositories are supported",
+					NSLocalizedFailureReasonErrorKey: "\(pointOfFailure) failed.",
+				]
+			))
+		}
+		return .success(Repository(pointer))
 	}
 
 	/// Clone the repository from a given URL.
@@ -194,12 +219,13 @@ public final class Repository {
 	                        checkoutProgress: CheckoutProgressBlock? = nil) -> Result<Repository, NSError> {
 		LibGit2Bootstrap.ensureInitialized
 		let payload = RemoteCallbackPayload(credentials: credentials)
-		return withExtendedLifetime(payload) { () -> Result<Repository, NSError> in
+		let progress = checkoutProgress.map(CheckoutProgressPayload.init)
+		return withExtendedLifetime((payload, progress)) { () -> Result<Repository, NSError> in
 			var options = cloneOptions(
 				bare: bare,
 				localClone: localClone,
 				fetchOptions: fetchOptions(payload: Unmanaged.passUnretained(payload).toOpaque()),
-				checkoutOptions: checkoutOptions(strategy: checkoutStrategy, progress: checkoutProgress))
+				checkoutOptions: checkoutOptions(strategy: checkoutStrategy, progress: progress))
 
 			var pointer: OpaquePointer? = nil
 			let remoteURLString = (remoteURL as NSURL).isFileReferenceURL() ? remoteURL.path : remoteURL.absoluteString
@@ -214,8 +240,7 @@ public final class Repository {
 				return Result.failure(NSError(gitError: result, pointOfFailure: "git_clone"))
 			}
 
-			let repository = Repository(pointer!)
-			return Result.success(repository)
+			return Repository.wrapSHA1(pointer!, pointOfFailure: "git_clone")
 		}
 	}
 
@@ -686,14 +711,17 @@ public final class Repository {
 	/// :param: progress A block that's called with the progress of the checkout.
 	/// :returns: Returns a result with void or the error that occurred.
 	public func checkout(strategy: CheckoutStrategy, progress: CheckoutProgressBlock? = nil) -> Result<(), NSError> {
-		var options = checkoutOptions(strategy: strategy, progress: progress)
+		let payload = progress.map(CheckoutProgressPayload.init)
+		return withExtendedLifetime(payload) { () -> Result<(), NSError> in
+			var options = checkoutOptions(strategy: strategy, progress: payload)
 
-		let result = git_checkout_head(self.pointer, &options)
-		guard result == GIT_OK.rawValue else {
-			return Result.failure(NSError(gitError: result, pointOfFailure: "git_checkout_head"))
+			let result = git_checkout_head(self.pointer, &options)
+			guard result == GIT_OK.rawValue else {
+				return Result.failure(NSError(gitError: result, pointOfFailure: "git_checkout_head"))
+			}
+
+			return Result.success(())
 		}
-
-		return Result.success(())
 	}
 
 	/// Check out the given OID.
@@ -1181,6 +1209,12 @@ public final class Repository {
 		}
 		var listOptions = pointer.move()
 		listOptions.flags = options.rawValue
+		// libgit2 2.0 refreshes the index by default, which takes `index.lock`: a commit or an add
+		// on another `Repository` at that moment then fails with GIT_ELOCKED. Keep status read-only
+		// unless the caller asks. libgit2 refuses the `updateIndex` flag together with this field.
+		if !options.contains(.updateIndex) {
+			listOptions.update_index = GIT_INDEX_UPDATE_NONE
+		}
 		pointer.deallocate()
 
 		var unsafeStatus: OpaquePointer? = nil
@@ -1209,7 +1243,8 @@ public final class Repository {
 
 	/// - returns: `.success(true)` iff there is a git repository at `url`,
 	///   `.success(false)` if there isn't,
-	///   and a `.failure` if there's been an error.
+	///   and a `.failure` if there's been an error, or if `at(_:)` can't use the repository
+	///   because it is not SHA-1.
 	public static func isValid(url: URL) -> Result<Bool, NSError> {
 		LibGit2Bootstrap.ensureInitialized
 		var pointer: OpaquePointer?
@@ -1222,7 +1257,7 @@ public final class Repository {
 		case GIT_ENOTFOUND.rawValue:
 			return .success(false)
 		case GIT_OK.rawValue:
-			return .success(true)
+			return wrapSHA1(pointer!, pointOfFailure: "git_repository_open_ext").map { _ in true }
 		default:
 			return .failure(NSError(gitError: result, pointOfFailure: "git_repository_open_ext"))
 		}
